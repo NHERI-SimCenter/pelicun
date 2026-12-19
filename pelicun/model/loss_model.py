@@ -1963,7 +1963,10 @@ class RepairModel_DS(RepairModel_Base):
             eco_levels = [0, 1, 4]
             eco_columns = ['cmp', 'loc', 'ds']
 
-        eco_group = dmg_quantities.T.groupby(level=eco_levels)
+        # Undamaged quantities (DS0) have no repair consequence, so they should
+        # not count toward economies of scale.
+        is_damaged = dmg_quantities.columns.get_level_values('ds') != '0'
+        eco_group = dmg_quantities.loc[:, is_damaged].T.groupby(level=eco_levels)
         eco_qnt = eco_group.sum().mask(eco_group.count() == 0, np.nan).T
         assert eco_qnt.columns.names == eco_columns
 
