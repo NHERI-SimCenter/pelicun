@@ -1031,12 +1031,12 @@ class TestRepairModel_DS(TestRepairModel_Base):
 
         captured: list[pd.DataFrame] = []
 
-        def capture(eco_qnt: pd.DataFrame) -> dict:
+        def capture(_self: RepairModel_DS, eco_qnt: pd.DataFrame) -> dict:
             captured.append(eco_qnt)
             msg = 'stop after aggregation'
             raise ValueError(msg)
 
-        monkeypatch.setattr(ds_model, '_calc_median_consequence', capture)
+        monkeypatch.setattr(RepairModel_DS, '_calc_median_consequence', capture)
         with pytest.raises(ValueError, match='stop after aggregation'):
             ds_model.calculate(dmg_quantities)
 
