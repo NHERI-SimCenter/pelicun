@@ -997,6 +997,53 @@ class TestRepairModel_DS(TestRepairModel_Base):
             ).rename_axis(columns=['cmp', 'ds', 'loc']),
         )
 
+    @pytest.mark.parametrize(
+        ('across_floors', 'expected'),
+        [
+            (True, {'cmp.A': [1.00, 3.00]}),
+            (False, {('cmp.A', '1'): [1.00, 2.00], ('cmp.A', '2'): [0.00, 1.00]}),
+        ],
+    )
+    def test_calculate_eco_qnt_excludes_ds0(
+        self,
+        assessment_instance: Assessment,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        across_floors: bool,
+        expected: dict,
+    ) -> None:
+        # Undamaged quantities (DS0) should not count toward economies
+        # of scale when quantities are aggregated across damage states.
+        ds_model = RepairModel_DS(assessment_instance)
+        ds_model.loss_map = pd.DataFrame({'Repair': ['cmp.A']}, index=['cmp.A'])
+        assessment_instance.options.eco_scale = {
+            'AcrossFloors': across_floors,
+            'AcrossDamageStates': True,
+        }
+        dmg_quantities = pd.DataFrame(
+            {
+                ('cmp.A', '1', '1', '0', '0'): [3.00, 0.00],
+                ('cmp.A', '1', '1', '0', '1'): [1.00, 2.00],
+                ('cmp.A', '2', '1', '0', '0'): [2.00, 1.00],
+                ('cmp.A', '2', '1', '0', '2'): [0.00, 1.00],
+            }
+        ).rename_axis(columns=['cmp', 'loc', 'dir', 'uid', 'ds'])
+
+        captured: list[pd.DataFrame] = []
+
+        def capture(eco_qnt: pd.DataFrame) -> dict:
+            captured.append(eco_qnt)
+            msg = 'stop after aggregation'
+            raise ValueError(msg)
+
+        monkeypatch.setattr(ds_model, '_calc_median_consequence', capture)
+        with pytest.raises(ValueError, match='stop after aggregation'):
+            ds_model.calculate(dmg_quantities)
+
+        pd.testing.assert_frame_equal(
+            captured[0], pd.DataFrame(expected), check_names=False
+        )
+
 
 class TestRepairModel_LF(TestRepairModel_Base):
     def test_convert_loss_parameter_units(
