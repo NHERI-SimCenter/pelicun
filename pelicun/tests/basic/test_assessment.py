@@ -293,7 +293,7 @@ def test_irreparability_building_capacity(
     )
     expected = lognorm.cdf(expected_max, s=0.3, scale=0.01)
     ds_sample = ensure_value(asmt.damage.ds_model.ds_sample)
-    irreparable = ds_sample['irreparable'].eq(1).any(axis=1)
+    irreparable = ds_sample.loc[:, ['irreparable']].eq(1).any(axis=1)
     assert irreparable.mean() == pytest.approx(expected, abs=0.02)
 
     # Force even a two-story case into separate damage calculation batches.
@@ -302,10 +302,13 @@ def test_irreparability_building_capacity(
     # available: the larger demand's flags must contain the smaller ones.
     asmt.damage.calculate(block_batch_size=1)
     ds_sample = ensure_value(asmt.damage.ds_model.ds_sample)
-    rid_ds = ds_sample['excessiveRID'].eq(1)
+    rid_ds = ds_sample.loc[:, ['excessiveRID']].eq(1)
     max_key = max(residual_drifts, key=residual_drifts.__getitem__)
     _, loc, direction = max_key.split('-')
-    max_exceeded = rid_ds.loc[:, pd.IndexSlice[loc, direction, :, :]].any(axis=1)
+    max_columns = (rid_ds.columns.get_level_values('loc') == loc) & (
+        rid_ds.columns.get_level_values('dir') == direction
+    )
+    max_exceeded = rid_ds.loc[:, max_columns].any(axis=1)
     pd.testing.assert_series_equal(rid_ds.any(axis=1), max_exceeded)
     assert max_exceeded.mean() == pytest.approx(expected, abs=0.02)
 
@@ -353,8 +356,8 @@ def test_irreparability_conditioned_on_no_collapse(tmp_path: Path) -> None:
         damage_process_approach='FEMA P-58',
     )
     ds_sample = ensure_value(asmt.damage.ds_model.ds_sample)
-    collapsed = ds_sample['collapse'].eq(1).any(axis=1)
-    irreparable = ds_sample['irreparable'].eq(1).any(axis=1)
+    collapsed = ds_sample.loc[:, ['collapse']].eq(1).any(axis=1)
+    irreparable = ds_sample.loc[:, ['irreparable']].eq(1).any(axis=1)
     assert collapsed.mean() == 0.5
     assert not (collapsed & irreparable).any()
     assert irreparable[~collapsed].mean() == pytest.approx(0.5, abs=0.03)
