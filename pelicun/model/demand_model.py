@@ -524,7 +524,9 @@ class DemandModel(PelicunModel):
         ----------
         configuration: dict
             Residual drift inference configuration. The `method` key
-            selects the inference method.
+            selects the inference method. For FEMA P-58, either provide
+            `params` with a single `yield_drift` value or provide yield drifts
+            keyed by direction at the top level (legacy CLI format).
 
         Raises
         ------
@@ -535,12 +537,7 @@ class DemandModel(PelicunModel):
         """
         method = configuration['method']
 
-        if method in {'FEMA P58', 'FEMA P-58'}:
-            params = configuration.get('params', {})
-            self.estimate_RID_and_adjust_sample(params=params, method=method)
-            return
-
-        if method != 'trilinear_weibull':
+        if method not in {'FEMA P58', 'FEMA P-58', 'trilinear_weibull'}:
             msg = f'Invalid residual drift inference method: `{method}`.'
             raise ValueError(msg)
 
@@ -556,13 +553,36 @@ class DemandModel(PelicunModel):
 
         pid = demand_sample['PID']
 
-        rid = self.estimate_RID_trilinear_weibull(
-            pid,
-            model=configuration.get('model'),
-            training_data=configuration.get('training_data'),
-            model_config=configuration.get('model_parameters'),
-            force_fit=configuration.get('force_fit', False),
-        )
+        if method in {'FEMA P58', 'FEMA P-58'}:
+            if 'params' in configuration:
+                rid = self.estimate_RID_fema_p58(
+                    pid,
+                    yield_drift=float(configuration['params']['yield_drift']),
+                )
+            else:
+                # Preserve the legacy CLI format with one yield drift per
+                # direction, including configurations that specify only some
+                # of the available directions.
+                rid_list = [
+                    self.estimate_RID_fema_p58(
+                        pid.loc[:, idx[:, str(direction)]],
+                        yield_drift=float(yield_drift),
+                    )
+                    for direction, yield_drift in configuration.items()
+                    if direction != 'method'
+                ]
+                if not rid_list:
+                    msg = 'FEMA P-58 residual drift inference requires yield drift values.'
+                    raise ValueError(msg)
+                rid = pd.concat(rid_list, axis=1)
+        else:
+            rid = self.estimate_RID_trilinear_weibull(
+                pid,
+                model=configuration.get('model'),
+                training_data=configuration.get('training_data'),
+                model_config=configuration.get('model_parameters'),
+                force_fit=configuration.get('force_fit', False),
+            )
 
         rid_units = pd.Series('unitless', index=rid.columns)
         demand_sample_ext = pd.concat([demand_sample, rid], axis=1)

@@ -718,24 +718,12 @@ class DLCalculationAssessment(AssessmentBase):
             }
         )
 
-        # get the generated demand sample
-        demand_sample_tuple = self.demand.save_sample(save_units=True)
-        assert demand_sample_tuple is not None
-        demand_sample, demand_units = demand_sample_tuple
-        assert isinstance(demand_sample, pd.DataFrame)
-        assert isinstance(demand_units, pd.Series)
-
-        demand_sample = pd.concat([demand_sample, demand_units.to_frame().T])
-
         # get residual drift estimates, if needed
         if residual_drift_inference:
             self.demand.infer_residual_drift(residual_drift_inference)
 
-        # add a constant one demand
-        demand_sample['ONE', '0', '1'] = np.ones(demand_sample.shape[0])
-        demand_sample.loc['Units', ('ONE', '0', '1')] = 'unitless'
-
-        self.demand.load_sample(base.convert_to_SimpleIndex(demand_sample, axis=1))
+        # add a constant one demand to the current sample
+        self.demand.expand_sample('ONE', 1.0, 'unitless')
 
     def calculate_asset(
         self,
