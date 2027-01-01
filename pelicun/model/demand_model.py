@@ -430,7 +430,7 @@ class DemandModel(PelicunModel):
         data = self._load_residual_drift_training_data(training_data)
 
         rid_model = ResidualDriftTrilinearWeibullModel(config)
-        rid_model.fit(data)
+        rid_model.fit(data, rng=self._asmnt.options.rng)
 
         self.residual_drift_model = rid_model
         self.residual_drift_model_config = config.copy()

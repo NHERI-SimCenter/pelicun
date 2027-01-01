@@ -153,6 +153,7 @@ class Model(ABC):
         method: OptimizationMethod = 'mle',
         *,
         global_search: bool = True,
+        rng: np.random.Generator | None = None,
     ) -> None:
         """Fit the model parameters.
 
@@ -162,6 +163,8 @@ class Model(ABC):
             Optimization objective to use.
         global_search
             If true, use basin hopping before the local optimizer.
+        rng
+            Optional random number generator used by basin hopping.
 
         Raises
         ------
@@ -178,6 +181,7 @@ class Model(ABC):
                 T=DEFAULT_BASINHOPPING_TEMPERATURE,
                 stepsize=DEFAULT_BASINHOPPING_STEPSIZE,
                 niter_success=DEFAULT_BASINHOPPING_SUCCESS_ITERATIONS,
+                seed=rng,
                 minimizer_kwargs={
                     'method': optimizer_method,
                     'jac': jac,
@@ -245,18 +249,45 @@ class Model(ABC):
         )
         return float(loss)
 
-    def generate_rid_samples(self, pid_samples: npt.NDArray) -> npt.NDArray:
+    def generate_rid_samples(
+        self,
+        pid_samples: npt.NDArray,
+        *,
+        rng: np.random.Generator | None = None,
+        uniform_sample: npt.NDArray | None = None,
+    ) -> npt.NDArray:
         """Generate RID samples from PID samples using inverse transform sampling.
+
+        Parameters
+        ----------
+        pid_samples
+            Peak interstory drift realizations.
+        rng
+            Optional generator used for fresh uniform samples.
+        uniform_sample
+            Optional uniforms with the same shape as the PID sample, for
+            correlated sampling or intentional reuse. Previous draws stored
+            on the model are diagnostic only and are not reused implicitly.
 
         Returns
         -------
         npt.NDArray
             Simulated RID samples.
-        """
-        if self.uniform_sample is None:
-            self.uniform_sample = np.random.uniform(0.00, 1.00, len(pid_samples))
 
-        rid_samples = self.evaluate_inverse_cdf(self.uniform_sample, pid_samples)
+        Raises
+        ------
+        ValueError
+            If the supplied uniform and PID samples have different shapes.
+        """
+        if uniform_sample is None:
+            use_rng = rng if rng is not None else np.random.default_rng()
+            uniform_sample = use_rng.uniform(0.0, 1.0, size=pid_samples.shape)
+        elif uniform_sample.shape != pid_samples.shape:
+            msg = 'Uniform and PID samples must have the same shape.'
+            raise ValueError(msg)
+
+        rid_samples = self.evaluate_inverse_cdf(uniform_sample, pid_samples)
+        self.uniform_sample = uniform_sample
         self.sim_pid = pid_samples
         self.sim_rid = rid_samples
         return rid_samples
@@ -899,7 +930,12 @@ class ResidualDriftTrilinearWeibullModel:
 
         self._validate_config()
 
-    def fit(self, psdr_rsdr_data: pd.DataFrame) -> None:
+    def fit(
+        self,
+        psdr_rsdr_data: pd.DataFrame,
+        *,
+        rng: np.random.Generator | None = None,
+    ) -> None:
         """Fit the residual drift model to structural analysis data.
 
         Parameters
@@ -908,6 +944,8 @@ class ResidualDriftTrilinearWeibullModel:
             Structural analysis data used to fit the RID|PID models. The index
             must include `loc` and `dir`, and the columns must include `PID`
             and `RID`.
+        rng
+            Optional random number generator used for model fitting.
 
         """
         self._validate_fit_input(psdr_rsdr_data)
@@ -915,11 +953,11 @@ class ResidualDriftTrilinearWeibullModel:
         self._initialize_fit_state(data)
 
         if self.approach == 'max_max':
-            self._fit_max_max_models(data)
+            self._fit_max_max_models(data, rng)
             self.fitted = True
             return
 
-        self._fit_story_models(data)
+        self._fit_story_models(data, rng)
         self.correlation_matrix = self._estimate_corr(data)
         self.fitted = True
 
@@ -936,7 +974,7 @@ class ResidualDriftTrilinearWeibullModel:
             PID realizations. Columns must use a MultiIndex with levels `loc`
             and `dir`.
         rng
-            Random number generator used for copula sampling.
+            Random number generator used for residual drift sampling.
 
         Returns
         -------
@@ -949,11 +987,11 @@ class ResidualDriftTrilinearWeibullModel:
         pid_locations = self._sorted_column_values(pid_df, 'loc')
         pid_directions = self._sorted_column_values(pid_df, 'dir')
 
+        use_rng = rng if rng is not None else np.random.default_rng()
         if self.approach == 'max_max':
-            return self._sample_max_max(pid_df, pid_directions)
+            return self._sample_max_max(pid_df, pid_directions, use_rng)
 
         self._check_sample_locations(pid_locations)
-        use_rng = rng if rng is not None else np.random.default_rng()
         return self._sample_story(pid_df, pid_locations, pid_directions, use_rng)
 
     def diagnostic_plots(
@@ -1070,11 +1108,12 @@ class ResidualDriftTrilinearWeibullModel:
         model_fit_method: OptimizationMethod,
         *,
         global_search: bool = True,
+        rng: np.random.Generator | None = None,
     ) -> Model_Trilinear_Weibull:
         model = Model_Trilinear_Weibull()
         model.add_data(raw_pid=raw_pid, raw_rid=raw_rid)
         model.censoring_limit = censoring_limit
-        model.fit(method=model_fit_method, global_search=global_search)
+        model.fit(method=model_fit_method, global_search=global_search, rng=rng)
         return model
 
     @staticmethod
@@ -1112,7 +1151,9 @@ class ResidualDriftTrilinearWeibullModel:
         self.correlation_matrix = None
         self.fitted = False
 
-    def _fit_max_max_models(self, data: pd.DataFrame) -> None:
+    def _fit_max_max_models(
+        self, data: pd.DataFrame, rng: np.random.Generator | None
+    ) -> None:
         group_levels = [name for name in data.index.names if name != 'loc']
         if not group_levels:
             msg = (
@@ -1128,12 +1169,15 @@ class ResidualDriftTrilinearWeibullModel:
                 raw_rid=data_maxmax['RID'].to_numpy(),
                 censoring_limit=self.censoring_limit,
                 model_fit_method=self.model_fit_method,
+                rng=rng,
             )
             return
 
-        self._fit_max_max_models_by_direction(data_maxmax)
+        self._fit_max_max_models_by_direction(data_maxmax, rng)
 
-    def _fit_max_max_models_by_direction(self, data_maxmax: pd.DataFrame) -> None:
+    def _fit_max_max_models_by_direction(
+        self, data_maxmax: pd.DataFrame, rng: np.random.Generator | None
+    ) -> None:
         if 'dir' not in data_maxmax.index.names:
             msg = (
                 'For `max_max` with `fit_directions_together=False`, the grouped '
@@ -1157,16 +1201,21 @@ class ResidualDriftTrilinearWeibullModel:
                 raw_rid=data_maxmax_dir['RID'].to_numpy(),
                 censoring_limit=self.censoring_limit,
                 model_fit_method=self.model_fit_method,
+                rng=rng,
             )
 
-    def _fit_story_models(self, data: pd.DataFrame) -> None:
+    def _fit_story_models(
+        self, data: pd.DataFrame, rng: np.random.Generator | None
+    ) -> None:
         if self.fit_directions_together:
-            self._fit_story_models_by_location(data)
+            self._fit_story_models_by_location(data, rng)
             return
 
-        self._fit_story_models_by_location_and_direction(data)
+        self._fit_story_models_by_location_and_direction(data, rng)
 
-    def _fit_story_models_by_location(self, data: pd.DataFrame) -> None:
+    def _fit_story_models_by_location(
+        self, data: pd.DataFrame, rng: np.random.Generator | None
+    ) -> None:
         for location in self.locations:
             data_loc = self._data_for_index_value(data, 'loc', location)
             if data_loc.empty:
@@ -1178,10 +1227,11 @@ class ResidualDriftTrilinearWeibullModel:
                 raw_rid=data_loc['RID'].to_numpy(),
                 censoring_limit=self.censoring_limit,
                 model_fit_method=self.model_fit_method,
+                rng=rng,
             )
 
     def _fit_story_models_by_location_and_direction(
-        self, data: pd.DataFrame
+        self, data: pd.DataFrame, rng: np.random.Generator | None
     ) -> None:
         for location in self.locations:
             for direction in self.directions:
@@ -1198,6 +1248,7 @@ class ResidualDriftTrilinearWeibullModel:
                     raw_rid=data_loc_dir['RID'].to_numpy(),
                     censoring_limit=self.censoring_limit,
                     model_fit_method=self.model_fit_method,
+                    rng=rng,
                 )
 
     def _estimate_corr(self, data: pd.DataFrame) -> pd.DataFrame:
@@ -1359,6 +1410,7 @@ class ResidualDriftTrilinearWeibullModel:
         self,
         pid_df: pd.DataFrame,
         pid_directions: list[str],
+        rng: np.random.Generator,
     ) -> pd.DataFrame:
         if len(pid_directions) != EXPECTED_PID_COLUMN_COUNT:
             msg = (
@@ -1369,7 +1421,7 @@ class ResidualDriftTrilinearWeibullModel:
         direction = pid_directions[0]
         pid_max = pid_df.max(axis=1).to_numpy()
         model = self._max_max_model_for_direction(direction)
-        rid_vals = model.generate_rid_samples(pid_max)
+        rid_vals = model.generate_rid_samples(pid_max, rng=rng)
 
         return pd.DataFrame(
             rid_vals,
@@ -1474,8 +1526,9 @@ class ResidualDriftTrilinearWeibullModel:
             pid_dir_level,
         )
         model = self._story_model_for_location_direction(location, direction)
-        model.uniform_sample = uniform_sample
-        rid_vals = model.generate_rid_samples(pid_vals)
+        rid_vals = model.generate_rid_samples(
+            pid_vals, uniform_sample=uniform_sample
+        )
         return pd.Series(
             rid_vals,
             index=pid_df.index,

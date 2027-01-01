@@ -239,24 +239,26 @@ def test_cli_fitted_weibull_residual_drift(
     training_path = tmp_path / 'training.parquet'
     pd.DataFrame({'PID': pid, 'RID': rid}, index=index).to_parquet(training_path)
 
-    # Seed and restore the global RNG used in Weibull fitting and sampling.
+    inference = {
+        'method': 'trilinear_weibull',
+        'model_parameters': {
+            'approach': 'max_max',
+            'fit_directions_together': True,
+        },
+        'training_data': str(training_path),
+    }
+    # The assessment seed, not the global NumPy RNG, controls fitting
+    # and sampling in both directions.
     random_state = np.random.get_state()
-    np.random.seed(123)
     try:
-        sample = _run_demand_cli(
-            tmp_path,
-            monkeypatch,
-            {
-                'method': 'trilinear_weibull',
-                'model_parameters': {
-                    'approach': 'max_max',
-                    'fit_directions_together': True,
-                },
-                'training_data': str(training_path),
-            },
-        )
+        np.random.seed(123)
+        sample = _run_demand_cli(tmp_path, monkeypatch, inference)
+        np.random.seed(456)
+        repeated = _run_demand_cli(tmp_path, monkeypatch, inference)
     finally:
         np.random.set_state(random_state)
+    pd.testing.assert_frame_equal(sample, repeated)
+    assert not np.array_equal(sample['RID-0-1'], sample['RID-0-2'])
 
     assert set(sample.columns) == {
         'PID-1-1',
