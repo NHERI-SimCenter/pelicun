@@ -47,6 +47,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.stats import lognorm
 
 from pelicun import assessment, base
 from pelicun.base import ensure_value
@@ -226,6 +227,137 @@ def test_calculate_damage_collapse_fragility_custom_demand_type() -> None:
             component_database='None',
             collapse_fragility=collapse_fragility,
         )
+
+
+@pytest.mark.parametrize(
+    ('residual_drifts', 'expected_max'),
+    [
+        ({'RID-1-1': 0.01}, 0.01),
+        ({'RID-1-1': 0.01, 'RID-2-1': 0.01}, 0.01),
+        ({'RID-0-1': 0.01}, 0.01),
+        (
+            {
+                'RID-1-1': 0.007,
+                'RID-1-2': 0.011,
+                'RID-2-1': 0.014,
+                'RID-2-2': 0.008,
+            },
+            0.014,
+        ),
+    ],
+)
+@pytest.mark.parametrize('sampling_method', ['LHS', 'MonteCarlo'])
+def test_irreparability_building_capacity(
+    tmp_path: Path,
+    residual_drifts: dict[str, float],
+    expected_max: float,
+    sampling_method: str,
+) -> None:
+    # The irreparability fragility is evaluated once per building against
+    # the maximum RID over all stories and directions, rather than once
+    # per independently sampled story/direction.
+    sample_size = 10000
+    asmt = assessment.DLCalculationAssessment(
+        {
+            'Seed': 123,
+            'Sampling': {'SamplingMethod': sampling_method},
+        }
+    )
+    demand_sample = pd.DataFrame(
+        {'ONE-0-1': 1.0, **residual_drifts}, index=range(sample_size)
+    )
+    units_row = pd.DataFrame(
+        'unitless', index=['Units'], columns=demand_sample.columns, dtype=object
+    )
+    asmt.demand.load_sample(pd.concat([demand_sample, units_row]))
+    original_demands = ensure_value(asmt.demand.sample).copy()
+
+    asset_csv = tmp_path / 'asset.csv'
+    asset_csv.write_text(',Units,Location,Direction,Theta_0,Family\n')
+
+    asmt.calculate_asset(
+        num_stories=2,
+        component_assignment_file=str(asset_csv),
+        collapse_fragility_demand_type=None,
+        component_sample_file=None,
+        add_irreparable_damage_columns=True,
+    )
+    asmt.calculate_damage(
+        length_unit='m',
+        component_database='None',
+        irreparable_damage={
+            'DriftCapacityMedian': 0.01,
+            'DriftCapacityLogStd': 0.3,
+        },
+        damage_process_approach='FEMA P-58',
+    )
+    expected = lognorm.cdf(expected_max, s=0.3, scale=0.01)
+    ds_sample = ensure_value(asmt.damage.ds_model.ds_sample)
+    irreparable = ds_sample['irreparable'].eq(1).any(axis=1)
+    assert irreparable.mean() == pytest.approx(expected, abs=0.02)
+
+    # Force even a two-story case into separate damage calculation batches.
+    # The same building-level capacity must be shared in later batches.
+    # Without the damage process, the individual excessiveRID flags remain
+    # available: the larger demand's flags must contain the smaller ones.
+    asmt.damage.calculate(block_batch_size=1)
+    ds_sample = ensure_value(asmt.damage.ds_model.ds_sample)
+    rid_ds = ds_sample['excessiveRID'].eq(1)
+    max_key = max(residual_drifts, key=residual_drifts.__getitem__)
+    _, loc, direction = max_key.split('-')
+    max_exceeded = rid_ds.loc[:, pd.IndexSlice[loc, direction, :, :]].any(axis=1)
+    pd.testing.assert_series_equal(rid_ds.any(axis=1), max_exceeded)
+    assert max_exceeded.mean() == pytest.approx(expected, abs=0.02)
+
+    # The demand sample itself is unchanged.
+    pd.testing.assert_frame_equal(ensure_value(asmt.demand.sample), original_demands)
+
+
+def test_irreparability_conditioned_on_no_collapse(tmp_path: Path) -> None:
+    sample_size = 10000
+    asmt = assessment.DLCalculationAssessment({'Seed': 123})
+    demand_sample = pd.DataFrame(
+        {
+            'ONE-0-1': 1.0,
+            'PID-1-1': np.repeat([0.02, 0.10], sample_size // 2),
+            'RID-1-1': 0.01,
+            'RID-2-1': 0.01,
+        }
+    )
+    units_row = pd.DataFrame(
+        'unitless', index=['Units'], columns=demand_sample.columns, dtype=object
+    )
+    asmt.demand.load_sample(pd.concat([demand_sample, units_row]))
+    asset_csv = tmp_path / 'asset.csv'
+    asset_csv.write_text(',Units,Location,Direction,Theta_0,Family\n')
+    asmt.calculate_asset(
+        num_stories=2,
+        component_assignment_file=str(asset_csv),
+        collapse_fragility_demand_type='PID',
+        component_sample_file=None,
+        add_irreparable_damage_columns=True,
+    )
+    asmt.calculate_damage(
+        length_unit='m',
+        component_database='None',
+        collapse_fragility={
+            'DemandType': 'PID',
+            'CapacityDistribution': None,
+            'CapacityMedian': 0.05,
+            'Theta_1': None,
+        },
+        irreparable_damage={
+            'DriftCapacityMedian': 0.01,
+            'DriftCapacityLogStd': 0.3,
+        },
+        damage_process_approach='FEMA P-58',
+    )
+    ds_sample = ensure_value(asmt.damage.ds_model.ds_sample)
+    collapsed = ds_sample['collapse'].eq(1).any(axis=1)
+    irreparable = ds_sample['irreparable'].eq(1).any(axis=1)
+    assert collapsed.mean() == 0.5
+    assert not (collapsed & irreparable).any()
+    assert irreparable[~collapsed].mean() == pytest.approx(0.5, abs=0.03)
 
 
 def test_assessment_calc_unit_scale_factor() -> None:

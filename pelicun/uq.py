@@ -2843,9 +2843,11 @@ class RandomVariableRegistry:
 
         # Generate controlling samples from a uniform distribution for free RVs
         if 'LHS' in method:
+            # Keep a two-dimensional shape even when all RVs are anchored
+            # to a previously sampled variable outside this registry.
             bin_low = np.array(
                 [self._rng.permutation(sample_size) for i in range(rv_count)]
-            )
+            ).reshape(rv_count, sample_size)
 
             if method == 'LHS_midpoint':
                 u_rv = np.ones([rv_count, sample_size]) * 0.5
