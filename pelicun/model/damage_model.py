@@ -788,6 +788,30 @@ class DamageModel_DS(DamageModel_Base):
         )
         batches = component_blocks.index.get_level_values(0).unique()
 
+        # FEMA P-58 irreparability is a building-level fragility evaluated
+        # against the maximum residual drift. Preserve the individual
+        # excessiveRID performance groups, but share their controlling
+        # capacity sample across every location, direction, and batch.
+        # Otherwise, the probability of irreparability grows with the
+        # number of independently sampled story capacities.
+        rid_blocks = component_blocks.loc[
+            component_blocks.index.get_level_values('cmp') == 'excessiveRID',
+            'Blocks',
+        ]
+        rid_capacity_anchor = None
+        if rid_blocks.sum() > 1:
+            rid_capacity_anchor = uq.UniformRandomVariable(
+                name='excessiveRID-building', theta=np.array([0.0, 1.0])
+            )
+            shared_capacity_registry = uq.RandomVariableRegistry(
+                self._asmnt.options.rng
+            )
+            shared_capacity_registry.add_RV(rid_capacity_anchor)
+            assert self._asmnt.options.sampling_method is not None
+            shared_capacity_registry.generate_sample(
+                sample_size=sample_size, method=self._asmnt.options.sampling_method
+            )
+
         self.log.msg(
             f'Number of Component Blocks: {component_blocks["Blocks"].sum()}',
             prepend_timestamp=False,
@@ -814,7 +838,10 @@ class DamageModel_DS(DamageModel_Base):
             # each component limit state. The latter is primarily needed to
             # handle limit states with multiple, mutually exclusive DS options
             capacity_sample, lsds_sample = self._generate_dmg_sample(
-                sample_size, performance_group, scaling_specification
+                sample_size,
+                performance_group,
+                scaling_specification,
+                rid_capacity_anchor=rid_capacity_anchor,
             )
 
             # Get the required demand types for the analysis
@@ -945,6 +972,8 @@ class DamageModel_DS(DamageModel_Base):
         sample_size: int,
         pgb: pd.DataFrame,
         scaling_specification: dict | None = None,
+        *,
+        rid_capacity_anchor: uq.BaseRandomVariable | None = None,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """
         Generate the damage sample.
@@ -970,6 +999,9 @@ class DamageModel_DS(DamageModel_Base):
             containing an operation followed by the value formatted as
             a float.  The operation can be '+' for addition, '-' for
             subtraction, '*' for multiplication, and '/' for division.
+        rid_capacity_anchor: BaseRandomVariable, optional
+            Shared controlling sample for the building-level residual drift
+            fragility, reused across performance group batches.
 
         Returns
         -------
@@ -995,7 +1027,9 @@ class DamageModel_DS(DamageModel_Base):
             raise ValueError(msg)
 
         # Create capacity and LSD RVs for each performance group
-        capacity_rvs, lsds_rvs = self._create_dmg_RVs(pgb, scaling_specification)
+        capacity_rvs, lsds_rvs = self._create_dmg_RVs(
+            pgb, scaling_specification, rid_capacity_anchor=rid_capacity_anchor
+        )
 
         if self._asmnt.log.verbose:
             self.log.msg('Sampling capacities...', prepend_timestamp=True)
@@ -1172,7 +1206,11 @@ class DamageModel_DS(DamageModel_Base):
         return ds_sample
 
     def _create_dmg_RVs(  # noqa: N802, C901
-        self, pgb: pd.DataFrame, scaling_specification: dict | None = None
+        self,
+        pgb: pd.DataFrame,
+        scaling_specification: dict | None = None,
+        *,
+        rid_capacity_anchor: uq.BaseRandomVariable | None = None,
     ) -> tuple[uq.RandomVariableRegistry, uq.RandomVariableRegistry]:
         """
         Create random variables for the damage calculation.
@@ -1208,6 +1246,8 @@ class DamageModel_DS(DamageModel_Base):
                 are required for different realizations, a list of strings can
                 be provided. When 'ALL' is used as the key, the operation will
                 be applied to all limit states.
+        rid_capacity_anchor: BaseRandomVariable, optional
+            Shared controlling sample for all excessiveRID capacity variables.
 
         Returns
         -------
@@ -1546,7 +1586,12 @@ class DamageModel_DS(DamageModel_Base):
                         # Anchor all other limit state random variables to
                         # the first one to consider the perfect correlation
                         # between capacities in each LS
-                        if ls_id == limit_states[0]:
+                        if (
+                            cmp_id == 'excessiveRID'
+                            and rid_capacity_anchor is not None
+                        ):
+                            anchor = rid_capacity_anchor
+                        elif ls_id == limit_states[0]:
                             anchor = None
                         else:
                             anchor = anchor_rvs[block_i]
